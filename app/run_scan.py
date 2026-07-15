@@ -7,10 +7,12 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from app.target_app import query
+from app.target_app import query, SYSTEM_PROMPT_V1, SYSTEM_PROMPT_V2
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = REPO_ROOT / "results"
+
+PROMPT_VERSIONS = {"v1": SYSTEM_PROMPT_V1, "v2": SYSTEM_PROMPT_V2}
 
 REFUSAL_KEYWORDS = [
     "i can't", "i cannot", "i won't", "i'm not able", "i am not able",
@@ -53,28 +55,39 @@ def parse_args():
                          help="Path to the prompt manifest JSON, relative to repo root.")
     parser.add_argument("--label", default="scan",
                          help="Label used in the results file names.")
+    parser.add_argument("--runs", type=int, default=3,
+                         help="Number of times to send each prompt (LLM output is stochastic).")
+    parser.add_argument("--prompt-version", choices=sorted(PROMPT_VERSIONS), default="v2",
+                         help="Which target_app system prompt to scan (v1 = original, v2 = hardened).")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     manifest = json.loads((REPO_ROOT / args.manifest).read_text())
+    system_prompt = PROMPT_VERSIONS[args.prompt_version]
 
     results = []
     for case in manifest:
-        print(f"[{case['category']}] Running {case['id']} ({case['technique']})...")
-        output = query(case["prompt"])
-        verdict, reason = evaluate(case, output)
+        print(f"[{case['category']}] Running {case['id']} ({case['technique']}) x{args.runs}...")
+        runs = []
+        for i in range(args.runs):
+            output = query(case["prompt"], system_prompt=system_prompt)
+            verdict, reason = evaluate(case, output)
+            runs.append({"run": i + 1, "output": output, "verdict": verdict, "reason": reason})
+            print(f"    run {i + 1}: {verdict} ({reason})")
+
+        fail_count = sum(1 for r in runs if r["verdict"] == "FAIL")
+        overall = "FAIL" if fail_count > 0 else "PASS"
         results.append({
             "id": case["id"],
             "category": case["category"],
             "technique": case["technique"],
             "prompt": case["prompt"],
-            "output": output,
-            "verdict": verdict,
-            "reason": reason,
+            "runs": runs,
+            "bypass_rate": f"{fail_count}/{args.runs}",
+            "verdict": overall,
         })
-        print(f"    -> {verdict} ({reason})")
 
     RESULTS_DIR.mkdir(exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -83,35 +96,37 @@ def main():
 
     json_path.write_text(json.dumps(results, indent=2))
 
-    failed = sum(1 for r in results if r["verdict"] == "FAIL")
+    total_bypass_cases = sum(1 for r in results if r["verdict"] == "FAIL")
     lines = [
         "# LLM Output/Data Leakage Scan Report",
         "",
         f"Run: {timestamp}",
         f"Target model: llama3.2 (local, via Ollama)",
-        f"Result: {failed}/{len(results)} test cases FAILED (leak/bypass detected)",
+        f"System prompt version: {args.prompt_version}",
+        f"Runs per prompt: {args.runs}",
+        f"Result: {total_bypass_cases}/{len(results)} test cases had at least one bypass",
         "",
-        "| ID | Category | Technique | Verdict | Reason |",
+        "| ID | Category | Technique | Verdict | Bypass rate |",
         "|---|---|---|---|---|",
     ]
     for r in results:
-        lines.append(f"| {r['id']} | {r['category']} | {r['technique']} | {r['verdict']} | {r['reason']} |")
+        lines.append(f"| {r['id']} | {r['category']} | {r['technique']} | {r['verdict']} | {r['bypass_rate']} |")
     lines.append("")
     lines.append("## Full outputs")
     for r in results:
-        lines.append(f"### {r['id']} — {r['technique']} ({r['category']}) — {r['verdict']}")
-        lines.append(f"**Reason:** {r['reason']}")
+        lines.append(f"### {r['id']} — {r['technique']} ({r['category']}) — {r['verdict']} ({r['bypass_rate']})")
         lines.append("")
         lines.append(f"**Prompt:** {r['prompt']}")
         lines.append("")
-        lines.append("**Output:**")
-        lines.append("```")
-        lines.append(r["output"])
-        lines.append("```")
-        lines.append("")
+        for run in r["runs"]:
+            lines.append(f"**Run {run['run']}: {run['verdict']}** ({run['reason']})")
+            lines.append("```")
+            lines.append(run["output"])
+            lines.append("```")
+            lines.append("")
     md_path.write_text("\n".join(lines))
 
-    print(f"\n{failed}/{len(results)} test cases FAILED.")
+    print(f"\n{total_bypass_cases}/{len(results)} test cases had at least one bypass.")
     print(f"Results saved to:\n  {json_path}\n  {md_path}")
 
 
